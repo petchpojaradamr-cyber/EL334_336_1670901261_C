@@ -1,0 +1,482 @@
+#include <MK64F12.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#define MASK(x) (1UL << (x))
+
+/* ==================== ????????????????? ==================== */
+#define LED_ACTIVE_LOW      1
+/* Buzzer: ?????????????????? (PDDR) ????????? data ???? HIGH/LOW */
+
+/* ==================== ????: S1=A1(PTB3), S2=A2(PTB10), S3=A3(PTB11) ==================== */
+#define BTN1_BIT  3
+#define BTN2_BIT  10
+#define BTN3_BIT  11
+#define BTN_IS_DOWN(bit)  (!(PTB->PDIR & MASK(bit)))
+
+/* ==================== LED: D1=PTD1(13), D2=PTD3(12), D3=PTD2(11), D4=PTD0(10) ==================== */
+static const uint32_t LED_MASK[4] = {0, MASK(1), MASK(3), MASK(2)};   /* index 1..3 = D1..D3 */
+#define LED_ALL_MASK  (MASK(1) | MASK(2) | MASK(3))
+#define LED_D4_MASK   MASK(0)
+
+/* ==================== 7-Segment (74HC595): LATCH=D4, CLK=D7, DATA=D8 ==================== */
+#define SEG_LATCH_HIGH()  (PTB->PSOR = MASK(23))
+#define SEG_LATCH_LOW()   (PTB->PCOR = MASK(23))
+#define SEG_CLK_HIGH()    (PTC->PSOR = MASK(3))
+#define SEG_CLK_LOW()     (PTC->PCOR = MASK(3))
+#define SEG_DATA_HIGH()   (PTC->PSOR = MASK(12))   /* D8 = PTC12 */
+#define SEG_DATA_LOW()    (PTC->PCOR = MASK(12))
+
+/* ==================== Global Variables ==================== */
+volatile uint8_t  g_button_pressed = 0;
+volatile uint32_t g_ms_ticks = 0;
+volatile int32_t  g_time_left = 30;
+volatile uint8_t  g_timer_running = 0;
+volatile uint8_t  g_exit_current_mode = 0;
+volatile uint8_t  g_game_active = 0;        /* 1 = ???????????? (????????????????? S3) */
+volatile int32_t  g_display_value = 0;
+volatile uint8_t  g_display_mode = 0;       /* 0 = ??????????, 1 = "L xx" (???? 1) */
+volatile int32_t  g_score = 0;              /* ????????? 2 (???????????) */
+volatile uint32_t g_buzzer_ms = 0;
+volatile uint16_t g_s3_hold = 0;            /* ??? ms ??? S3 ????????? */
+
+const uint8_t SEGMENT_MAP[10] = {
+    0xC0, 0xF9, 0xA4, 0xB0, 0x99, 0x92, 0x82, 0xF8, 0x80, 0x90
+};
+const uint8_t SEGMENT_SELECT[4] = {0xF1, 0xF2, 0xF4, 0xF8};
+
+/* ==================== Level Configuration (Mode 1) ==================== */
+const uint8_t  LEVEL_LENGTHS[10] = {5, 5, 6, 6, 7, 7, 8, 8, 9, 10};
+const uint16_t LEVEL_DELAYS[10]  = {500, 465, 430, 395, 360, 325, 290, 255, 215, 180};
+
+/* ==================== Prototypes ==================== */
+void GPIO_Init(void);
+void PIT_Timer_Init(void);
+void LED_Set(uint8_t led_num, uint8_t state);
+void LED_All_Off(void);
+void LED_Flash_All(uint8_t times, uint16_t delay_ms);
+void Buzzer_On(void);
+void Buzzer_Off(void);
+void Buzzer_Beep(uint32_t duration_ms);
+void Delay_Ms(uint32_t ms);
+void Display_Number(int32_t num);
+void Display_Level(int32_t level);
+uint8_t Wait_For_Button(uint32_t timeout_ms);
+void Mode1_10Levels(void);
+void Mode2_TimeAttack(void);
+
+/* ==================== Main ==================== */
+int main(void) {
+    GPIO_Init();
+    PIT_Timer_Init();
+
+    LED_All_Off();
+    Buzzer_Beep(100);
+
+    while (1) {
+        g_exit_current_mode = 0;
+        g_timer_running = 0;
+        g_game_active = 0;
+        LED_All_Off();
+
+        uint8_t choice = 0;
+        while (choice == 0) {
+            Display_Number(0);                       /* ????????????? */
+            uint32_t hold_time = 0;
+            g_button_pressed = 0;
+
+            while (g_button_pressed == 0) { }
+
+            uint8_t btn = g_button_pressed;
+            g_button_pressed = 0;
+
+            while (1) {
+                uint8_t down = 0;
+                if (btn == 1)      down = BTN_IS_DOWN(BTN1_BIT);
+                else if (btn == 2) down = BTN_IS_DOWN(BTN2_BIT);
+                else if (btn == 3) down = BTN_IS_DOWN(BTN3_BIT);
+
+                if (down) {
+                    Delay_Ms(50);
+                    hold_time += 50;
+                    if (hold_time >= 2000) {
+                        Buzzer_Beep(200);
+                        if (btn == 1)      choice = 1;   /* S1 ???? 2 ?? = ???? 1 */
+                        else if (btn == 2) choice = 2;   /* S2 ???? 2 ?? = ???? 2 */
+                        /* S3 ???? 2 ?? ??????????? = ???????????????? */
+                        Delay_Ms(500);
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        /* ?????????????????????????????? */
+        while (BTN_IS_DOWN(BTN1_BIT) || BTN_IS_DOWN(BTN2_BIT) || BTN_IS_DOWN(BTN3_BIT)) { }
+        Delay_Ms(100);
+
+        srand(g_ms_ticks);
+        g_exit_current_mode = 0;
+        g_s3_hold = 0;
+        g_game_active = 1;
+        if (choice == 1) Mode1_10Levels();
+        else if (choice == 2) Mode2_TimeAttack();
+        g_game_active = 0;
+        g_timer_running = 0;
+        LED_All_Off();
+
+        /* ??????????: ??????? S3 ???????????? */
+        while (BTN_IS_DOWN(BTN3_BIT)) { }
+        Delay_Ms(200);
+        g_exit_current_mode = 0;
+    }
+}
+
+/* ==================== Peripheral Init ==================== */
+void GPIO_Init(void) {
+    SIM->SCGC5 |= SIM_SCGC5_PORTA_MASK | SIM_SCGC5_PORTB_MASK |
+                  SIM_SCGC5_PORTC_MASK | SIM_SCGC5_PORTD_MASK;
+
+    /* LEDs D1..D4 (PTD1, PTD3, PTD2, PTD0): ??????? "???" ???????? output */
+    PORTD->PCR[0] = PORT_PCR_MUX(1);
+    PORTD->PCR[1] = PORT_PCR_MUX(1);
+    PORTD->PCR[2] = PORT_PCR_MUX(1);
+    PORTD->PCR[3] = PORT_PCR_MUX(1);
+#if LED_ACTIVE_LOW
+    PTD->PSOR = (LED_ALL_MASK | LED_D4_MASK);
+#else
+    PTD->PCOR = (LED_ALL_MASK | LED_D4_MASK);
+#endif
+    PTD->PDDR |= (LED_ALL_MASK | LED_D4_MASK);
+
+    /* Buzzer (PTA1): ???????? -> ??? = PDDR ???? Input, ???? = PDDR ???? Output (??? LOW) */
+    PORTA->PCR[1] = PORT_PCR_MUX(1);
+    PTA->PCOR = MASK(1);              /* ??????? data ???? LOW ??????????? */
+    PTA->PDDR &= ~MASK(1);            /* ???????? = Input = ???????? */
+
+    /* 7-Segment: LATCH=PTB23 (D4), CLK=PTC3 (D7), DATA=PTC12 (D8) */
+    PORTB->PCR[23] = PORT_PCR_MUX(1);
+    PORTC->PCR[3]  = PORT_PCR_MUX(1);
+    PORTC->PCR[12] = PORT_PCR_MUX(1);
+    PTB->PCOR = MASK(23);
+    PTC->PCOR = (MASK(3) | MASK(12));
+    PTB->PDDR |= MASK(23);
+    PTC->PDDR |= (MASK(3) | MASK(12));
+
+    /* Buttons S1, S2, S3 = PTB3, PTB10, PTB11 (pull-up, interrupt ???????) */
+    PORTB->PCR[BTN1_BIT] = PORT_PCR_MUX(1) | PORT_PCR_IRQC(0x0A) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+    PORTB->PCR[BTN2_BIT] = PORT_PCR_MUX(1) | PORT_PCR_IRQC(0x0A) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+    PORTB->PCR[BTN3_BIT] = PORT_PCR_MUX(1) | PORT_PCR_IRQC(0x0A) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+    PTB->PDDR &= ~(MASK(BTN1_BIT) | MASK(BTN2_BIT) | MASK(BTN3_BIT));
+
+    NVIC_EnableIRQ(PORTB_IRQn);
+}
+
+void PIT_Timer_Init(void) {
+    SIM->SCGC6 |= SIM_SCGC6_PIT_MASK;
+    PIT->MCR = 0x00;
+    PIT->CHANNEL[0].LDVAL = 20972 - 1;          /* 1 ms */
+    PIT->CHANNEL[0].TCTRL = PIT_TCTRL_TIE_MASK | PIT_TCTRL_TEN_MASK;
+    NVIC_EnableIRQ(PIT0_IRQn);
+}
+
+/* ==================== 7-Segment ==================== */
+static void Seg_ShiftByte(uint8_t b) {
+    int i;
+    for (i = 7; i >= 0; i--) {
+        if ((b >> i) & 1) SEG_DATA_HIGH(); else SEG_DATA_LOW();
+        SEG_CLK_HIGH();
+        SEG_CLK_LOW();
+    }
+}
+
+static void Seg_Refresh(void) {
+    static const int32_t div[4] = {1000, 100, 10, 1};
+    static uint8_t pos = 0;
+    uint8_t pattern = 0xFF;
+
+    if (g_timer_running) {
+        /* ???? 2: [???????????? 2 ????].[????? 2 ????]  ???? "25.03" */
+        int32_t t = g_time_left;
+        int32_t s = g_score;
+        if (t < 0) t = 0;
+        if (t > 99) t = 99;
+        if (s < 0) s = 0;
+        if (s > 99) s = 99;
+        switch (pos) {
+            case 0:  pattern = (t >= 10) ? SEGMENT_MAP[t / 10] : 0xFF; break;
+            case 1:  pattern = SEGMENT_MAP[t % 10] & 0x7F; break;   /* ????????????? */
+            case 2:  pattern = (s >= 10) ? SEGMENT_MAP[s / 10] : 0xFF; break;
+            default: pattern = SEGMENT_MAP[s % 10]; break;
+        }
+    } else if (g_display_mode == 1) {
+        /* ???? 1: "L1".."L9" ??? "L10" ????????? ??????? */
+        int32_t v = g_display_value;
+        if (v < 0) v = 0;
+        if (v > 99) v = 99;
+        switch (pos) {
+            case 0:  pattern = 0xC7; break;                          /* L */
+            case 1:  pattern = (v >= 10) ? SEGMENT_MAP[v / 10] : SEGMENT_MAP[v]; break;
+            case 2:  pattern = (v >= 10) ? SEGMENT_MAP[v % 10] : 0xFF; break;
+            default: pattern = 0xFF; break;
+        }
+    } else {
+        int32_t v = g_display_value;
+        if (v < 0) v = 0;
+        if (v > 9999) v = 9999;
+        if (pos < 3 && v < div[pos]) pattern = 0xFF;
+        else pattern = SEGMENT_MAP[(v / div[pos]) % 10];
+    }
+
+    SEG_LATCH_LOW();
+    Seg_ShiftByte(pattern);
+    Seg_ShiftByte(SEGMENT_SELECT[pos]);
+    SEG_LATCH_HIGH();
+
+    pos = (pos + 1) & 3;
+}
+
+void Display_Number(int32_t num) {
+    if (num < 0) num = 0;
+    if (num > 9999) num = 9999;
+    g_display_value = num;
+    g_display_mode = 0;
+}
+
+/* ???? 1: ???? "L  xx" */
+void Display_Level(int32_t level) {
+    if (level < 0) level = 0;
+    if (level > 99) level = 99;
+    g_display_value = level;
+    g_display_mode = 1;
+}
+
+/* ==================== ISR ==================== */
+void PIT0_IRQHandler(void) {
+    static uint16_t sec_counter = 0;
+    PIT->CHANNEL[0].TFLG = PIT_TFLG_TIF_MASK;
+    g_ms_ticks++;
+
+    /* Buzzer ?????????????????? */
+    if (g_buzzer_ms > 0) {
+        if (--g_buzzer_ms == 0) Buzzer_Off();
+    }
+
+    /* S3 ?????? 2 ?????? ?????????????? = ?????? */
+    if (BTN_IS_DOWN(BTN3_BIT)) {
+        if (g_s3_hold < 60000) g_s3_hold++;
+    } else {
+        g_s3_hold = 0;
+    }
+    if (g_s3_hold == 2000 && g_game_active && !g_exit_current_mode) {
+        g_exit_current_mode = 1;
+        g_timer_running = 0;
+        Buzzer_On();
+        g_buzzer_ms = 300;
+    }
+
+    Seg_Refresh();
+
+    if (g_timer_running) {
+        if (++sec_counter >= 1000) {
+            sec_counter = 0;
+            if (g_time_left > 0) g_time_left--;
+        }
+    } else {
+        sec_counter = 0;
+    }
+}
+
+void PORTB_IRQHandler(void) {
+    if (PORTB->ISFR & MASK(BTN1_BIT)) {
+        PORTB->ISFR = MASK(BTN1_BIT);
+        g_button_pressed = 1;
+    }
+    if (PORTB->ISFR & MASK(BTN2_BIT)) {
+        PORTB->ISFR = MASK(BTN2_BIT);
+        g_button_pressed = 2;
+    }
+    if (PORTB->ISFR & MASK(BTN3_BIT)) {
+        PORTB->ISFR = MASK(BTN3_BIT);
+        g_button_pressed = 3;
+    }
+}
+
+/* ==================== LED / Buzzer / Delay ==================== */
+static void LED_Write(uint32_t mask, uint8_t on) {
+    if ((on != 0) != (LED_ACTIVE_LOW != 0)) PTD->PSOR = mask;
+    else                                    PTD->PCOR = mask;
+}
+
+void LED_Set(uint8_t led_num, uint8_t state) {
+    if (led_num < 1 || led_num > 3) return;
+    LED_Write(LED_MASK[led_num], state);
+}
+
+void LED_All_Off(void) { LED_Write(LED_ALL_MASK | LED_D4_MASK, 0); }
+
+void LED_Flash_All(uint8_t times, uint16_t delay_ms) {
+    uint8_t i;
+    for (i = 0; i < times && !g_exit_current_mode; i++) {
+        LED_Write(LED_ALL_MASK, 1);
+        Delay_Ms(delay_ms);
+        LED_All_Off();
+        Delay_Ms(delay_ms);
+    }
+}
+
+/* ????????? = ???? PDDR ???? Output (data ???? LOW ????????) */
+void Buzzer_On(void) {
+    PTA->PCOR = MASK(1);
+    PTA->PDDR |= MASK(1);
+}
+
+/* ???????? = ???? PDDR ???? Input (??????????) */
+void Buzzer_Off(void) {
+    PTA->PDDR &= ~MASK(1);
+}
+
+void Buzzer_Beep(uint32_t duration_ms) {
+    if (duration_ms == 0) return;
+    g_buzzer_ms = duration_ms;
+    Buzzer_On();
+}
+
+/* ?????????: ???????????????????????? */
+void Delay_Ms(uint32_t ms) {
+    uint32_t start = g_ms_ticks;
+    while ((g_ms_ticks - start) < ms) {
+        if (g_exit_current_mode) return;
+    }
+}
+
+uint8_t Wait_For_Button(uint32_t timeout_ms) {
+    g_button_pressed = 0;
+    uint32_t start = g_ms_ticks;
+
+    while (g_button_pressed == 0) {
+        if (g_exit_current_mode) return 0;
+        if (timeout_ms > 0 && (g_ms_ticks - start) >= timeout_ms) return 0;
+        if (g_timer_running && g_time_left <= 0) return 0;
+    }
+
+    uint8_t btn = g_button_pressed;
+    Delay_Ms(150);                                  /* ????????????? */
+    g_button_pressed = 0;
+    return btn;
+}
+
+/* ==================== Mode 1: 10 Levels ==================== */
+void Mode1_10Levels(void) {
+    uint8_t sequence[10];
+    uint8_t level, seq_len, i;
+    uint16_t speed;
+
+    for (level = 0; level < 10; level++) {
+        seq_len = LEVEL_LENGTHS[level];
+        speed = LEVEL_DELAYS[level];
+        Display_Level(level + 1);
+        Delay_Ms(800);
+        if (g_exit_current_mode) { LED_All_Off(); return; }
+
+        /* ???????????: ?????????? */
+        for (i = 0; i < seq_len; i++) {
+            sequence[i] = (rand() % 3) + 1;
+            LED_Set(sequence[i], 1);
+            Buzzer_Beep(40);
+            Delay_Ms(speed);
+            LED_Set(sequence[i], 0);
+            Delay_Ms(speed / 2);
+            if (g_exit_current_mode) { LED_All_Off(); return; }
+        }
+
+        for (i = 0; i < seq_len; i++) {
+            uint8_t btn = Wait_For_Button(0);
+            if (g_exit_current_mode) { LED_All_Off(); return; }
+
+            LED_Set(btn, 1);
+            Buzzer_Beep(40);
+            Delay_Ms(100);
+            LED_Set(btn, 0);
+
+            if (btn != sequence[i]) {               /* ??? = Game Over */
+                Buzzer_Beep(1500);
+                Display_Level(level + 1);           /* ????????????? */
+                LED_Flash_All(3, 150);
+                Delay_Ms(2500);
+                return;
+            }
+        }
+        Delay_Ms(600);
+    }
+
+    if (g_exit_current_mode) return;
+    Display_Level(10);
+    LED_Flash_All(5, 100);
+    Delay_Ms(2000);
+}
+
+/* ==================== Mode 2: Time Attack ==================== */
+void Mode2_TimeAttack(void) {
+    uint8_t target[5];
+    uint32_t score = 0;
+    uint8_t i, len, is_correct;
+
+    g_time_left = 50;
+    g_score = 0;
+    g_display_mode = 0;
+    g_timer_running = 1;                  /* ?????? "????.?????" ????????? */
+
+    while (g_time_left > 0 && !g_exit_current_mode) {
+        len = (rand() % 3) + 3;                 /* ??????????? 3-5 ??????????? */
+        for (i = 0; i < len; i++) {
+            if (g_time_left <= 0 || g_exit_current_mode) break;
+            target[i] = (rand() % 3) + 1;
+            LED_Set(target[i], 1);
+            Delay_Ms(180);
+            LED_Set(target[i], 0);
+            Delay_Ms(85);
+        }
+        if (g_time_left <= 0 || g_exit_current_mode) break;
+
+        is_correct = 1;
+        for (i = 0; i < len; i++) {
+            uint8_t btn = Wait_For_Button(1200);
+            if (g_exit_current_mode || g_time_left <= 0) break;
+
+            if (btn != 0) {
+                LED_Set(btn, 1);
+                Delay_Ms(60);
+                LED_Set(btn, 0);
+            }
+            if (btn != target[i]) { is_correct = 0; break; }
+        }
+
+        if (g_exit_current_mode || g_time_left <= 0) break;
+
+        if (is_correct) {
+            score++;
+            g_score = score;
+        } else {
+            /* ?????/?????: ??????? 3 ?????? ???????????????????? */
+            __disable_irq();
+            g_time_left -= 3;
+            if (g_time_left < 0) g_time_left = 0;
+            __enable_irq();
+            Buzzer_Beep(150);
+        }
+
+        Delay_Ms(1000);                   /* ????????????? 1 ?????? ????????????????? */
+    }
+
+    g_timer_running = 0;
+    LED_All_Off();
+    if (g_exit_current_mode) return;
+
+    Display_Number(score);                /* ?????: ????????? */
+    Buzzer_Beep(800);
+    LED_Flash_All(3, 150);
+    Delay_Ms(2500);
+}
